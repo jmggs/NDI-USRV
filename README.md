@@ -184,6 +184,18 @@ ndi-generator/
 
 ---
 
+### Broadcast Clock Fonts
+
+The broadcast clock uses DSEG7 Classic for digital time and date display.
+
+On Ubuntu/Debian, install the font package:
+
+    sudo apt install fonts-dseg
+
+DejaVu Sans is used as a fallback.
+
+---
+
 ## License
 
 MIT — use freely in production.  

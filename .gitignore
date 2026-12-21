@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Backups
+*.bak
+*.backup
+*.old
+*~
+
+# Temporary files
+*.tmp
+*.log
+
+# Local configuration
+channels.json
+channels.json.bak
+
+# Uploaded files
+uploads/
+
+# Editors
+.vscode/
+.idea/

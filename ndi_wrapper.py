@@ -46,14 +46,14 @@ class NDIlib_audio_frame_v3_t(ctypes.Structure):
         ("no_samples",      ctypes.c_int),
         ("timecode",        ctypes.c_int64),
         ("FourCC",          ctypes.c_int),
-        ("p_data",          ctypes.c_char_p),
+        ("p_data",          ctypes.c_void_p),
         ("channel_stride_or_data_size", ctypes.c_int),
         ("p_metadata",      ctypes.c_char_p),
         ("timestamp",       ctypes.c_int64),
     ]
 
 FOURCC_VIDEO_BGRA = 0x41524742
-FOURCC_AUDIO_FLTP = 0x50544c46
+FOURCC_AUDIO_FLTP = 0x70544C46
 
 # ── Load library ──────────────────────────────────────────────────────────────
 
@@ -170,7 +170,7 @@ class NDISender:
         af.no_samples = num_samples
         af.timecode = 0x8000000000000000
         af.FourCC = FOURCC_AUDIO_FLTP
-        af.p_data = ctypes.cast(self._abuf, ctypes.c_char_p)
+        af.p_data = ctypes.cast(self._abuf, ctypes.c_void_p)
         af.channel_stride_or_data_size = num_samples * 4
         af.p_metadata = None
         af.timestamp = 0
