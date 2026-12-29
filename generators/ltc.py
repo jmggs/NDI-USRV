@@ -1,60 +1,58 @@
 """
 NDI-USRV - SMPTE LTC Generator
 
-Fixed format:
-    25 fps
-    48000 Hz
-    Non-drop-frame
+Frame rates (non-drop): 23.976, 24, 25, 29.97, 30, 50, 59.94, 60.
+Sample rate 48000 Hz. CH1: LTC, CH2: identical LTC. Stereo float32 planar.
 
-Audio:
-    CH1: LTC
-    CH2: LTC
-    Stereo float32 planar
+Samples per frame are exact for every rate. At 29.97 and 59.94 the count
+alternates between two lengths so the average matches the real rate.
 
-Video:
-    BGRA
-    SMPTE timecode display
+LTC word layout (SMPTE 12M / ST 12-1):
+    24 and 30 fps      bit 27 = polarity correction (even number of ones)
+    25 fps             bit 59 = polarity correction (PAL layout)
+    50 fps             frame pairs: frame field holds floor(frame/2),
+                       bit 59 carries the frame LSB (PAL layout)
+    60 fps             frame pairs: frame field holds floor(frame/2),
+                       bit 27 carries the frame LSB
 
 Time reference:
-    Local Ubuntu system clock
-
-Features:
-    80-bit LTC frame
-    BCD timecode
-    SMPTE sync word
-    Biphase-mark encoding
-    25 fps phase correction at bit 59
-    Continuous output polarity
-    Shared video/audio timecode
+    A frame counter that advances at the real frame rate, kept modulo one
+    day of labels, and compared with the local clock at the same rate.
+    Integer rates therefore show time of day. Fractional rates run at their
+    real rate, so they drift from the clock the way non-drop timecode does.
+    If the counter drifts more than one second from the clock (clock step,
+    DST change) it is re-synchronised and a warning is logged.
 """
 
-import math
+import logging
 import time
-import datetime
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+log = logging.getLogger("ltc")
 
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-LTC_FPS = 25
 LTC_SAMPLE_RATE = 48000
 LTC_BITS = 80
-
-LTC_SAMPLES_PER_FRAME = (
-    LTC_SAMPLE_RATE // LTC_FPS
-)
-
 LTC_SYNC = 0x3FFD
-
 LTC_LEVEL_DBFS = -18.0
 
 LTC_AMPLITUDE = (
     10 ** (LTC_LEVEL_DBFS / 20.0)
 )
+
+# Nominal frame rates the LTC word can carry
+LTC_NOMINAL_RATES = (24, 25, 30, 50, 60)
+
+SECONDS_PER_DAY = 24 * 60 * 60
+
+# Re-synchronise to the clock when the counter drifts further than this
+RESYNC_THRESHOLD_SECONDS = 1.0
 
 
 # ============================================================
@@ -97,26 +95,48 @@ def _font(size):
 # LTC FRAME
 # ============================================================
 
-def _build_ltc_word(h, m, s, f):
+def _fps_text(fps_n, fps_d):
+
+    """Frame rate as shown on screen: 25, 29.97, 59.94, ..."""
+
+    if fps_d == 1:
+        return str(fps_n)
+
+    return f"{fps_n / fps_d:.3f}".rstrip("0").rstrip(".")
+
+
+def _ltc_layout(nominal):
+
+    """
+    (polarity bit, frame-pair encoding) for a nominal frame rate.
+    PAL layout (25 and 50 fps) uses bit 59, the others bit 27.
+    Above 30 fps the word carries frame pairs.
+    """
+
+    polarity_bit = 59 if nominal in (25, 50) else 27
+
+    return polarity_bit, nominal > 30
+
+
+def _build_ltc_word(h, m, s, f, nominal=25):
 
     """
     Build an 80-bit SMPTE LTC frame.
 
-    Format:
-        25 fps
-        Non-drop-frame
-
-    Bit 59:
-        Biphase-mark phase correction.
+    f is the frame label, 0 .. nominal-1. Above 30 fps the word carries
+    frame pairs: the frame field holds f // 2 and the polarity bit
+    position carries the least significant bit of f.
     """
 
     if not (
         0 <= h <= 23
         and 0 <= m <= 59
         and 0 <= s <= 59
-        and 0 <= f <= 24
+        and 0 <= f < nominal
     ):
         raise ValueError("Invalid LTC timecode")
+
+    polarity_bit, frame_pair = _ltc_layout(nominal)
 
     bits = [0] * LTC_BITS
 
@@ -127,9 +147,15 @@ def _build_ltc_word(h, m, s, f):
                 value >> i
             ) & 1
 
+    if frame_pair:
+        word_frame = f // 2
+        frame_lsb = f & 1
+    else:
+        word_frame = f
+
     # Frames
-    pack(f % 10, 0, 4)
-    pack(f // 10, 8, 2)
+    pack(word_frame % 10, 0, 4)
+    pack(word_frame // 10, 8, 2)
 
     # Drop-frame flag disabled
     bits[10] = 0
@@ -146,15 +172,19 @@ def _build_ltc_word(h, m, s, f):
     pack(h % 10, 48, 4)
     pack(h // 10, 56, 2)
 
-    # SMPTE sync word
+    # SMPTE sync word, transmitted most significant bit first
+    # (bit 64 first): 0011 1111 1111 1101
     for i in range(16):
         bits[64 + i] = (
-            LTC_SYNC >> i
+            LTC_SYNC >> (15 - i)
         ) & 1
 
-    # Phase correction for 25 fps.
-    # Ensure an even number of one bits.
-    bits[59] = sum(bits) & 1
+    if frame_pair:
+        bits[polarity_bit] = frame_lsb
+    else:
+        # Polarity correction: even number of one bits in the word
+        bits[polarity_bit] = 0
+        bits[polarity_bit] = sum(bits) & 1
 
     return bits
 
@@ -242,29 +272,38 @@ class LTCGenerator:
         **kw
     ):
 
-        # This generator is intentionally fixed to 25 fps.
-        if fps_n != 25 or fps_d != 1:
-            raise ValueError(
-                "LTC generator requires 25 fps"
-            )
-
-        if sample_rate != 48000:
+        if sample_rate != LTC_SAMPLE_RATE:
             raise ValueError(
                 "LTC generator requires 48000 Hz"
             )
 
         if drop_frame:
             raise ValueError(
-                "Drop-frame is not supported at 25 fps"
+                "Drop-frame timecode is not supported"
+            )
+
+        fps_n = int(fps_n)
+        fps_d = int(fps_d)
+
+        if fps_n <= 0 or fps_d <= 0:
+            raise ValueError(
+                "Invalid frame rate"
+            )
+
+        self.nominal = round(fps_n / fps_d)
+
+        if self.nominal not in LTC_NOMINAL_RATES:
+            raise ValueError(
+                f"LTC generator does not support {fps_n}/{fps_d} fps"
             )
 
         self.width = width
         self.height = height
 
-        self.fps_n = 25
-        self.fps_d = 1
+        self.fps_n = fps_n
+        self.fps_d = fps_d
 
-        self.sample_rate = 48000
+        self.sample_rate = LTC_SAMPLE_RATE
 
         self.drop_frame = False
 
@@ -272,7 +311,7 @@ class LTCGenerator:
 
         self.use_gpu = use_gpu
 
-        self.spf = LTC_SAMPLES_PER_FRAME
+        self._fps_text = _fps_text(fps_n, fps_d)
 
         self.encoder = BiphaseEncoder()
 
@@ -280,10 +319,14 @@ class LTCGenerator:
         self._current_frame = None
         self._audio_pending = False
 
-        self._silence = np.zeros(
-            self.spf * 2,
-            dtype=np.float32
-        ).tobytes()
+        # Video frames generated so far (audio of frame k follows video of frame k)
+        self._video_seq = 0
+
+        # Frame counter (labels since the start of the day)
+        self._frame_index = None
+        self.resync_count = 0
+
+        self._last_samples = self._samples_for(0)
 
         # Font sizes
         H = height
@@ -308,39 +351,114 @@ class LTCGenerator:
             max(13, H // 56)
         )
 
+        # Static parts of the picture, drawn once
+        self._template = self._build_template()
+
+    # ========================================================
+    # AUDIO SAMPLES PER FRAME
+    # ========================================================
+
+    def _samples_for(self, k):
+
+        """
+        Audio samples for video frame k. The cumulative count is exact,
+        so fractional rates never drift.
+        """
+
+        rate = LTC_SAMPLE_RATE * self.fps_d
+
+        return (
+            (rate * (k + 1)) // self.fps_n
+            - (rate * k) // self.fps_n
+        )
+
     # ========================================================
     # TIME REFERENCE
     # ========================================================
 
-    def _system_frame(self):
+    @staticmethod
+    def _reference_index(nominal, fps_n, fps_d):
 
         """
-        Obtain the current local system time
-        quantized to a 25 fps frame.
+        Local time as a frame count at the real frame rate, modulo one day
+        of labels. The counter advances at the same real rate, so the two
+        stay aligned without correction.
         """
 
-        timestamp_ns = time.time_ns()
+        now_ns = time.time_ns()
 
-        seconds = timestamp_ns // 1_000_000_000
+        offset_s = time.localtime(
+            now_ns // 1_000_000_000
+        ).tm_gmtoff
 
-        fraction_ns = (
-            timestamp_ns % 1_000_000_000
+        local_ns = now_ns + offset_s * 1_000_000_000
+
+        frames = (
+            local_ns * fps_n
+        ) // (fps_d * 1_000_000_000)
+
+        return frames % (nominal * SECONDS_PER_DAY)
+
+    @staticmethod
+    def _index_to_hmsf(index, nominal):
+
+        index %= nominal * SECONDS_PER_DAY
+
+        f = index % nominal
+        index //= nominal
+
+        s = index % 60
+        index //= 60
+
+        m = index % 60
+        h = index // 60
+
+        return (h, m, s, f)
+
+    def _advance_counter(self):
+
+        """
+        Advance the counter by exactly one frame, re-synchronising
+        if it drifts more than RESYNC_THRESHOLD_SECONDS from the clock.
+        """
+
+        modulus = self.nominal * SECONDS_PER_DAY
+
+        ref = self._reference_index(
+            self.nominal,
+            self.fps_n,
+            self.fps_d
         )
 
-        frame = (
-            fraction_ns * LTC_FPS
-        ) // 1_000_000_000
+        if self._frame_index is None:
+            self._frame_index = ref
+            return
 
-        dt = datetime.datetime.fromtimestamp(
-            seconds
-        )
+        self._frame_index = (
+            self._frame_index + 1
+        ) % modulus
 
-        return (
-            dt.hour,
-            dt.minute,
-            dt.second,
-            int(frame)
-        )
+        # Signed drift of the clock relative to the counter,
+        # wrapped to +/- half a day
+        drift = (
+            (ref - self._frame_index + modulus // 2)
+            % modulus
+        ) - modulus // 2
+
+        threshold = (
+            self.fps_n / self.fps_d
+        ) * RESYNC_THRESHOLD_SECONDS
+
+        if abs(drift) > threshold:
+
+            log.warning(
+                "LTC counter drifted %+d frames from the clock; "
+                "re-synchronising",
+                drift,
+            )
+
+            self._frame_index = ref
+            self.resync_count += 1
 
     # ========================================================
     # FRAME CONTROL
@@ -349,11 +467,15 @@ class LTCGenerator:
     def _next_frame(self):
 
         """
-        Use one timecode for video and audio.
+        Advance the counter and use one timecode for video and audio.
         """
 
+        self._advance_counter()
+
+        self._video_seq += 1
+
         self._current_frame = (
-            self._system_frame()
+            self._index_to_hmsf(self._frame_index, self.nominal)
         )
 
         self._audio_pending = True
@@ -366,21 +488,27 @@ class LTCGenerator:
 
     def get_audio_frame(self):
 
-        if self._current_frame is None:
-            return self._silence
+        if self._current_frame is None or not self._audio_pending:
 
-        if not self._audio_pending:
-            return self._silence
+            count = self._samples_for(self._video_seq)
+            self._last_samples = count
+
+            return np.zeros(
+                2 * count,
+                dtype=np.float32
+            ).tobytes()
+
+        count = self._samples_for(self._video_seq - 1)
 
         h, m, s, f = self._current_frame
 
         bits = _build_ltc_word(
-            h, m, s, f
+            h, m, s, f, self.nominal
         )
 
         ltc = self.encoder.encode(
             bits,
-            self.spf
+            count
         )
 
         ltc *= LTC_AMPLITUDE
@@ -394,12 +522,58 @@ class LTCGenerator:
         ).astype(np.float32)
 
         self._audio_pending = False
+        self._last_samples = count
 
         return stereo.tobytes()
 
     # ========================================================
     # VIDEO
     # ========================================================
+
+    def _build_template(self):
+
+        """
+        Draw everything that does not depend on the timecode.
+        Label and bit captions sit at fixed positions, so they are
+        drawn once here and copied for every frame.
+        """
+
+        W = self.width
+        H = self.height
+
+        img = Image.new("RGBA", (W, H), C_BG)
+        draw = ImageDraw.Draw(img)
+
+        cx = W // 2
+
+        draw.text(
+            (cx, int(H * 0.04)),
+            self.label.upper(),
+            font=self._f_lbl,
+            fill=C_WHITE,
+            anchor="mt"
+        )
+
+        bvx0 = int(W * 0.08)
+        bvx1 = int(W * 0.92)
+        bvy = H - int(H * 0.16)
+        bvh = int(H * 0.07)
+
+        draw.text(
+            (bvx0, bvy + bvh + 5),
+            "bit 0",
+            font=self._f_tiny,
+            fill=C_GREY
+        )
+
+        draw.text(
+            (bvx1 - 28, bvy + bvh + 5),
+            "79",
+            font=self._f_tiny,
+            fill=C_GREY
+        )
+
+        return img
 
     def get_video_frame(self):
 
@@ -408,11 +582,8 @@ class LTCGenerator:
         W = self.width
         H = self.height
 
-        img = Image.new(
-            "RGBA",
-            (W, H),
-            C_BG
-        )
+        # Start from the pre-drawn static parts
+        img = self._template.copy()
 
         draw = ImageDraw.Draw(img)
 
@@ -488,40 +659,22 @@ class LTCGenerator:
         )
 
         # ----------------------------------------------------
-        # METADATA
+        # METADATA (position depends on the digits, so per frame)
         # ----------------------------------------------------
 
         sep_y = by1 + int(H * 0.025)
 
-        meta = (
-            "25 FPS  |  SMPTE LTC  |  "
-            "NON DROP FRAME"
-        )
-
         draw.text(
             (cx, sep_y),
-            meta,
+            f"{self._fps_text} FPS  |  SMPTE LTC  |  NON DROP FRAME",
             font=self._f_meta,
             fill=C_AMBER,
             anchor="mt"
         )
 
-        # ----------------------------------------------------
-        # AUDIO INFORMATION
-        # ----------------------------------------------------
-
-        aud = (
-            "CH 1: LTC  |  "
-            "CH 2: LTC  |  "
-            "48 kHz"
-        )
-
         draw.text(
-            (
-                cx,
-                sep_y + int(H * 0.058)
-            ),
-            aud,
+            (cx, sep_y + int(H * 0.058)),
+            "CH 1: LTC  |  CH 2: LTC  |  48 kHz",
             font=self._f_aud,
             fill=C_GREY,
             anchor="mt"
@@ -532,7 +685,7 @@ class LTCGenerator:
         # ----------------------------------------------------
 
         bits = _build_ltc_word(
-            h, m, s, f
+            h, m, s, f, self.nominal
         )
 
         bvx0 = int(W * 0.08)
@@ -569,57 +722,8 @@ class LTCGenerator:
                 )
             )
 
-        draw.text(
-            (
-                bvx0,
-                bvy + bvh + 5
-            ),
-            "bit 0",
-            font=self._f_tiny,
-            fill=C_GREY
-        )
-
-        draw.text(
-            (
-                bvx1 - 28,
-                bvy + bvh + 5
-            ),
-            "79",
-            font=self._f_tiny,
-            fill=C_GREY
-        )
-
-        # ----------------------------------------------------
-        # LABEL
-        # ----------------------------------------------------
-
-        lbl = self.label.upper()
-
-        draw.text(
-            (
-                cx,
-                int(H * 0.04)
-            ),
-            lbl,
-            font=self._f_lbl,
-            fill=C_WHITE,
-            anchor="mt"
-        )
-
-        # ----------------------------------------------------
-        # RGBA TO BGRA
-        # ----------------------------------------------------
-
-        arr = np.array(
-            img,
-            dtype=np.uint8
-        )
-
-        arr[:, :, :3] = (
-            arr[:, :, [2, 1, 0]]
-        )
-
-        return arr.tobytes()
+        # PIL writes BGRA directly (no numpy channel swap)
+        return img.tobytes("raw", "BGRA")
 
     # ========================================================
     # AUDIO SAMPLE COUNT
@@ -628,4 +732,6 @@ class LTCGenerator:
     @property
     def audio_samples(self):
 
-        return self.spf
+        """Samples in the audio chunk returned by the last get_audio_frame()."""
+
+        return self._last_samples

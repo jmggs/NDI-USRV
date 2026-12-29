@@ -344,7 +344,7 @@ class ClockGenerator:
 
         hour = now.strftime("%H:%M")
         seconds = now.strftime("%S")
-        date_text = now.strftime("%d.%m.%Y")
+        date_text = now.strftime("%d.%m.  %Y")
         timezone_name = _get_timezone_name()
 
         # Horas e minutos
@@ -385,7 +385,7 @@ class ClockGenerator:
             draw,
             timezone_name,
             self.cy + R * 0.41,
-            R * 0.075,
+            R * 0.055,
             C_GREY,
             max_width=R * 1.40,
             style="regular"
